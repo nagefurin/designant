@@ -1,6 +1,9 @@
+import ast
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core import (
@@ -199,6 +202,164 @@ class BuildOrderTests(unittest.TestCase):
             build_order(rows, frequency_count=0, created_time_count=2),
             [100, 200, 300, 400],
         )
+
+
+class UnscoredCardConsistencyTests(unittest.TestCase):
+    def test_trailing_unscored_cards_are_oldest_first_in_both_frequency_modes(self):
+        rows = [
+            (100, "1"),
+            (200, "2"),
+            (300, ""),
+            (400, ""),
+            (500, ""),
+        ]
+
+        frequency_only = build_order(
+            rows,
+            frequency_count=1,
+            created_time_count=1,
+            created_reverse=True,
+            enable_freq_sort=True,
+            enable_time_sort=False,
+        )
+        both_enabled = build_order(
+            rows,
+            frequency_count=1,
+            created_time_count=0,
+            created_reverse=True,
+            enable_freq_sort=True,
+            enable_time_sort=True,
+        )
+
+        self.assertEqual(frequency_only[-3:], [300, 400, 500])
+        self.assertEqual(both_enabled[-3:], [300, 400, 500])
+
+
+def _load_addon_functions(*function_names):
+    """Load selected pure hook helpers without importing Anki/Qt."""
+    source_path = Path(__file__).resolve().parents[1] / "__init__.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    selected = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in function_names
+    ]
+    found = {node.name for node in selected}
+    missing = set(function_names) - found
+    if missing:
+        raise AssertionError(f"Add-on helper(s) not found: {sorted(missing)}")
+
+    namespace = {"Any": Any}
+    module = ast.Module(body=selected, type_ignores=[])
+    exec(compile(module, str(source_path), "exec"), namespace)
+    return namespace
+
+
+class AddonHookHelperTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bool_parser = _load_addon_functions("_parse_bool")["_parse_bool"]
+        cls.frequency_comparator = _load_addon_functions(
+            "_frequency_field_changed"
+        )["_frequency_field_changed"]
+
+    def test_parse_bool_handles_true_and_false_strings(self):
+        self.assertFalse(self.bool_parser("false", True))
+        self.assertTrue(self.bool_parser("true", False))
+        self.assertFalse(self.bool_parser("  OFF  ", True))
+        self.assertTrue(self.bool_parser("yes", False))
+        self.assertFalse(self.bool_parser(0, True))
+        self.assertTrue(self.bool_parser(1, False))
+        self.assertTrue(self.bool_parser("unknown", True))
+
+    def test_tag_only_note_edit_does_not_schedule_reorder(self):
+        stored_note = {"FreqSort": "123", "tags": "old"}
+        current_note = {"FreqSort": "123", "tags": "new"}
+
+        class FakeCollection:
+            def get_note(self, note_id):
+                self.asserted_note_id = note_id
+                return stored_note
+
+        class FakeTaskManager:
+            def __init__(self):
+                self.callbacks = []
+
+            def run_on_main(self, callback):
+                self.callbacks.append(callback)
+
+        class FakeNote(dict):
+            id = 42
+
+            def __init__(self, fields, collection):
+                super().__init__(fields)
+                self.col = collection
+
+        collection = FakeCollection()
+        note = FakeNote(current_note, collection)
+        taskman = FakeTaskManager()
+        scheduled = []
+
+        addon_functions = _load_addon_functions("_on_note_will_flush")
+        namespace = {
+            "Any": Any,
+            "_cached_frequency_field": "FreqSort",
+            "_frequency_field_changed": self.frequency_comparator,
+            "_schedule_note_update_if_enabled": lambda: scheduled.append(True),
+            "mw": SimpleNamespace(taskman=taskman),
+        }
+        addon_function = addon_functions["_on_note_will_flush"]
+        addon_function.__globals__.update(namespace)
+
+        addon_function(note)
+
+        self.assertEqual(collection.asserted_note_id, 42)
+        self.assertEqual(taskman.callbacks, [])
+        self.assertEqual(scheduled, [])
+
+    def test_frequency_field_edit_still_schedules_reorder(self):
+        stored_note = {"FreqSort": "123"}
+        current_note = {"FreqSort": "456"}
+
+        class FakeCollection:
+            def get_note(self, note_id):
+                return stored_note
+
+        class FakeTaskManager:
+            def __init__(self):
+                self.callbacks = []
+
+            def run_on_main(self, callback):
+                self.callbacks.append(callback)
+
+        class FakeNote(dict):
+            id = 43
+
+            def __init__(self, fields, collection):
+                super().__init__(fields)
+                self.col = collection
+
+        collection = FakeCollection()
+        note = FakeNote(current_note, collection)
+        taskman = FakeTaskManager()
+        scheduled = []
+
+        addon_function = _load_addon_functions(
+            "_on_note_will_flush"
+        )["_on_note_will_flush"]
+        addon_function.__globals__.update({
+            "Any": Any,
+            "_cached_frequency_field": "FreqSort",
+            "_frequency_field_changed": self.frequency_comparator,
+            "_schedule_note_update_if_enabled": lambda: scheduled.append(True),
+            "mw": SimpleNamespace(taskman=taskman),
+        })
+
+        addon_function(note)
+
+        self.assertEqual(len(taskman.callbacks), 1)
+        taskman.callbacks[0]()
+        self.assertEqual(scheduled, [True])
 
 
 class CardEligibilityTests(unittest.TestCase):
