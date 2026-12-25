@@ -140,7 +140,8 @@ def build_order(
         if card_id not in date_group_set
     ]
     final_unscored = [card_id for card_id in unscored if card_id not in date_group_set]
-    final_unscored.sort(reverse=created_reverse)
+    # Keep unscored cards oldest-first in every sorting mode.
+    final_unscored.sort()
 
     return (
         [card_id for card_id, _ in first_frequency]
