@@ -51,15 +51,33 @@ _DEFAULT_CONFIG: dict[str, Any] = {
 _reorder_running = False
 _reorder_again = False
 _profile_closing = False
+_cached_frequency_field = "FreqSort"
+
+
+def _parse_bool(value: object, default: bool) -> bool:
+    """Parse common boolean representations without treating 'false' as true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off"}:
+            return False
+    return default
 
 
 def _config() -> dict[str, Any]:
     """Read, flatten and normalize add-on configuration on the GUI thread."""
+    global _cached_frequency_field
     raw = mw.addonManager.getConfig(__name__) or {}
     config = flatten_config(raw, _DEFAULT_CONFIG)
 
     config["search_to_sort"] = str(config.get("search_to_sort", "deck:mining is:new")).strip() or "deck:mining is:new"
     config["frequency_field"] = str(config.get("frequency_field", "FreqSort")).strip() or "FreqSort"
+    _cached_frequency_field = config["frequency_field"]
     for key, default in (
         ("frequency_count", 20),
         ("created_time_count", 5),
@@ -70,6 +88,10 @@ def _config() -> dict[str, Any]:
         except (TypeError, ValueError):
             config[key] = default
 
+    bool_defaults = {
+        **_DEFAULT_CONFIG["sorting_options"],
+        **_DEFAULT_CONFIG["automatic_reordering"],
+    }
     for key in (
         "enable_freq_sort",
         "enable_time_sort",
@@ -81,7 +103,7 @@ def _config() -> dict[str, Any]:
         "reorder_on_sync",
         "show_tooltip",
     ):
-        config[key] = bool(config.get(key, False))
+        config[key] = _parse_bool(config.get(key), bool(bool_defaults[key]))
 
     return config
 
@@ -237,8 +259,21 @@ def _on_note_added(_note: Any) -> None:
         schedule_reorder()
 
 
+def _frequency_field_changed(note: Any, field_name: str) -> bool:
+    """Return whether the configured field differs from its stored value."""
+    try:
+        if note.col is None:
+            return True
+        old_note = note.col.get_note(int(note.id))
+        return str(old_note[field_name]) != str(note[field_name])
+    except Exception:
+        # Fail open: if we cannot reliably compare the values, preserve the
+        # existing behavior and schedule a reorder.
+        return True
+
+
 def _on_note_will_flush(note: Any) -> None:
-    """Catch edits saved through AnkiConnect updateNoteFields/updateNote.
+    """Catch AnkiConnect note updates that change the configured frequency field.
 
     Anki's Note._to_backend_note() fires note_will_flush before add/update.
     Existing notes have a non-zero ID; new notes are handled by the add hook.
@@ -247,7 +282,7 @@ def _on_note_will_flush(note: Any) -> None:
         is_existing_note = int(getattr(note, "id", 0) or 0) != 0
     except (TypeError, ValueError):
         is_existing_note = False
-    if is_existing_note:
+    if is_existing_note and _frequency_field_changed(note, _cached_frequency_field):
         mw.taskman.run_on_main(_schedule_note_update_if_enabled)
 
 
