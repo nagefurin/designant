@@ -258,10 +258,12 @@ def _load_addon_functions(*function_names):
 class AddonHookHelperTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.bool_parser = _load_addon_functions("_parse_bool")["_parse_bool"]
-        cls.frequency_comparator = _load_addon_functions(
-            "_frequency_field_changed"
-        )["_frequency_field_changed"]
+        cls.bool_parser = staticmethod(
+            _load_addon_functions("_parse_bool")["_parse_bool"]
+        )
+        cls.frequency_comparator = staticmethod(
+            _load_addon_functions("_frequency_field_changed")["_frequency_field_changed"]
+        )
 
     def test_parse_bool_handles_true_and_false_strings(self):
         self.assertFalse(self.bool_parser("false", True))
